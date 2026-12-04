@@ -177,18 +177,26 @@ archive_raw() {
 }
 
 backup() {
-  local day="$1" snap
+  local day="$1" snap need free
   if [ -z "${BACKUP_BUCKET:-}" ] || [ "${BACKUP_BUCKET}" = REPLACE_WITH_BUCKET_FROM_PROVISION ]; then log "backup $day: skipped, BACKUP_BUCKET not set"; return 0; fi
   if ! command -v aws >/dev/null 2>&1; then log "backup $day: skipped, aws CLI not installed"; return 0; fi
   snap="$STATE/audit-$day.sqlite"
-  rm -f "$snap" "$snap.gz"
+  # Snapshots of any day are temporary: one left by a killed run or a failed gzip (2026-11-26, 7.4 GB) filled the disk
+  # and every later backup, archive and gate failed for eight days. Clear them all before starting and on every exit.
+  rm -f "$STATE"/audit-*.sqlite "$STATE"/audit-*.sqlite.gz
+  # The raw snapshot is the database's size and the gzip briefly sits beside it: ask for 1.5x the database free.
+  need=$(( $(wc -c < data/audit.sqlite) * 3 / 2 ))
+  free=$(( $(df -Pk "$STATE" | awk 'NR==2 {print $4}') * 1024 ))
+  if [ "$free" -lt "$need" ]; then log "backup $day: skipped, $free bytes free in $STATE, needs $need"; return 1; fi
   # SQLite online backup: consistent even while probe or buy is writing (WAL).
   if ! node -e 'const D=require("better-sqlite3");const db=new D(process.argv[1],{readonly:true});db.backup(process.argv[2]).then(()=>db.close(),(e)=>{console.error("backup: "+e.message);process.exit(1)})' data/audit.sqlite "$snap" >> "$LOG" 2>&1; then
-    log "backup $day: snapshot failed"; rm -f "$snap"; return 1
+    log "backup $day: snapshot failed"; rm -f "$snap" "$snap.gz"; return 1
   fi
-  gzip -f "$snap"
-  if run aws s3 cp --only-show-errors "$snap.gz" "s3://$BACKUP_BUCKET/audit/$day.sqlite.gz"; then log "backup $day: uploaded"; touch "$STATE/backup-$day"; else log "backup $day: upload failed"; fi
-  rm -f "$snap.gz"
+  if ! gzip -f "$snap" >> "$LOG" 2>&1; then log "backup $day: gzip failed"; rm -f "$snap" "$snap.gz"; return 1; fi
+  if run aws s3 cp --only-show-errors "$snap.gz" "s3://$BACKUP_BUCKET/audit/$day.sqlite.gz"; then
+    log "backup $day: uploaded"; touch "$STATE/backup-$day"; rm -f "$snap" "$snap.gz"; return 0
+  fi
+  log "backup $day: upload failed"; rm -f "$snap" "$snap.gz"; return 1
 }
 
 runs_per_day() { set -- $LOOP_RUN_HOURS_UTC; echo "$#"; }
