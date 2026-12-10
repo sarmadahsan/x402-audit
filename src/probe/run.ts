@@ -15,6 +15,7 @@
  * resource was not probeable (no 402, no Base-exact requirement, unreachable). NULL rows are
  * reported as counts by `error` and never blamed on the seller or on us.
  */
+import { recordDeclaredExtensions } from "../x402/extensions.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db/index.js";
 import { classify } from "../classify.js";
@@ -518,6 +519,7 @@ export async function runProbeRound(db: Db, opts: ProbeRoundOptions): Promise<Ro
       const parsed = q.parsed;
       if (parsed) {
         if (parsed.version !== null) rec.x402_version = parsed.version;
+        recordDeclaredExtensions(db, { resourceId: row.resourceId, ts, via: "probe", envelope: parsed.envelope, version: parsed.version });
         rec.accepts_json = JSON.stringify(parsed.accepts.map((a) => a.raw));
       }
       const sel = parsed ? pickRequirement(parsed.accepts, opts.network, row.asset) : undefined;

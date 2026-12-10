@@ -3,6 +3,7 @@
  * last 7 days of probes (ties toward the lower price) > first probe ever. Same rule as the probe module;
  * duplicated here in a few lines so `buy` does not depend on probe internals.
  */
+import { createHash } from "node:crypto";
 import type { Db } from "../db/index.js";
 import { MODAL_PRICE_WINDOW_MS, REFERENCE_SOURCES, type ReferenceSource } from "../taxonomy.js";
 
@@ -35,4 +36,45 @@ export function referencePriceFor(db: Db, resourceId: number, now: number): { am
     .get(resourceId) as { amount_atomic: string } | undefined;
   if (first && isAtomic(first.amount_atomic)) return { amountAtomic: BigInt(first.amount_atomic).toString(), source: REFERENCE_SOURCES.FIRST_SEEN };
   return undefined;
+}
+
+/**
+ * How the Bazaar reference for a purchase was read (x402-foundation/x402#4367): `pre_purchase` when the seller's entry
+ * was re-read just before the purchase (refreshListing found it), `snapshot` when that re-read failed, was skipped or
+ * did not find the entry, so the last stored entry was used.
+ */
+export type ReferenceReadVia = "pre_purchase" | "snapshot";
+
+export interface ListingDocument {
+  /** The Bazaar entry exactly as stored in resources.raw_json. */
+  json: string;
+  /** SHA-256 (hex) of `json` as UTF-8. */
+  sha256: string;
+  /** The entry's own lastUpdated, when it has one. */
+  lastUpdated: string | null;
+}
+
+/** The stored Bazaar entry of a resource, as it stands now; undefined for a resource that is not a Bazaar listing. */
+export function listingDocument(db: Db, resourceId: number): ListingDocument | undefined {
+  const r = db.prepare("SELECT raw_json FROM resources WHERE id = ? AND source = 'bazaar'").get(resourceId) as { raw_json: string } | undefined;
+  if (!r?.raw_json) return undefined;
+  let lastUpdated: string | null = null;
+  try {
+    const v = (JSON.parse(r.raw_json) as { lastUpdated?: unknown } | null)?.lastUpdated;
+    if (typeof v === "string") lastUpdated = v;
+  } catch {
+    // keep the text; the digest still proves what we held
+  }
+  return { json: r.raw_json, sha256: createHash("sha256").update(r.raw_json, "utf8").digest("hex"), lastUpdated };
+}
+
+/** Record the reference document a call was judged against. Never throws: bookkeeping must not stop a purchase. */
+export function recordCallReference(db: Db, callId: number, readVia: ReferenceReadVia, doc: ListingDocument, now: number): void {
+  try {
+    db.prepare(
+      "INSERT OR IGNORE INTO call_references (call_id, read_via, listing_last_updated, document_sha256, document_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(callId, readVia, doc.lastUpdated, doc.sha256, doc.json, now);
+  } catch {
+    // bookkeeping only
+  }
 }

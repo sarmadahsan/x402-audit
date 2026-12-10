@@ -325,6 +325,24 @@ export const QUERIES = {
     WHERE in_denom = 1 AND failed = 1
     ORDER BY b.seller_id, c.ts DESC, b.id DESC`,
 
+  /**
+   * Every paid overcharge row in a seller's measured series, oldest first, with how its reference was read
+   * (overcharges.json, x402-foundation/x402#4367). Public fields only: no request or response bodies, no wallet.
+   */
+  buy_overcharge_rows: `${SELLER_CTE}
+    SELECT b.id AS call_id, c.ts AS ts, s.domain AS domain, r.url AS url, r.method AS method, c.source AS source,
+      CASE WHEN json_valid(c.quote_requirements_json) THEN json_extract(c.quote_requirements_json, '$.scheme') END AS scheme,
+      c.quote_network AS network,
+      b.quote_amount_atomic AS quote_atomic, b.reference_price_atomic AS reference_atomic, c.reference_source AS reference_source,
+      cr.read_via AS read_via, cr.listing_last_updated AS listing_last_updated, cr.document_sha256 AS document_sha256,
+      EXISTS (SELECT 1 FROM corrections k WHERE k.call_id = c.id AND k.kind = 'stale_listing') AS stale_listing,
+      EXISTS (SELECT 1 FROM corrections k WHERE k.call_id = c.id AND k.kind = 'reference_price') AS reference_corrected,
+      COALESCE(c.settlement_tx_hash, (SELECT st.tx_hash FROM settlements st WHERE st.call_id = c.id ORDER BY st.id LIMIT 1)) AS tx_hash
+    FROM b JOIN calls c ON c.id = b.id JOIN resources r ON r.id = c.resource_id JOIN sellers s ON s.id = b.seller_id
+    LEFT JOIN call_references cr ON cr.call_id = c.id
+    WHERE in_denom = 1 AND b.outcome = 'overcharge'
+    ORDER BY c.ts, b.id`,
+
   /** Failing validators per call (name and reason code; evidence_json is never exported). */
   validator_failures: `SELECT v.call_id AS call_id, v.validator AS validator, v.reason AS reason
     FROM validator_results v JOIN calls c ON c.id = v.call_id

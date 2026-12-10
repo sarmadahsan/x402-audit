@@ -69,6 +69,34 @@ decides), updates the snapshot and records a `price_events` row of kind
 event for every resource whose price moved between crawls. A lookup failure
 keeps the snapshot and is counted in the run's `listingRefresh` statistics.
 
+What an overcharge row compares is the amount the seller's 402 asked in that
+attempt against the reference. That amount is what was signed and settled (under
+`exact` with EIP-3009 the signature fixes the value), so every overcharge so far
+is "the 402 asked more than the reference", never "the seller took more than it
+quoted". A scheme where the signed amount is a maximum and settlement may take
+less would need a second comparison (settled against the accepted offer); every
+row so far is `exact`, and overcharges.json carries `scheme` per row.
+
+Since 2026-12-10 each purchase judged against the Bazaar keeps the entry it was
+judged against in `call_references`: `read_via` (`pre_purchase` when the re-read
+found the entry, `snapshot` when it failed or did not), the entry's own
+`lastUpdated`, the entry text exactly as stored in `resources.raw_json`, and its
+SHA-256. An entry is rewritten in place at every settlement, so a timestamp says
+when it was read and the digest says what it said. The export publishes every
+overcharge row with these fields in overcharges.json; rows from before have no
+document and are labelled `daily_crawl` (before the re-read existed) or
+`unrecorded` (after it, before it was recorded).
+
+### Declared extensions
+
+Since 2026-12-10 every parsed 402, from an unpaid probe or the one before a paid
+call, records the top-level `extensions` keys it declares in
+`declared_extensions` (one row per run of identical declarations; [] for none,
+which includes every v1 402). stress.json shows each stress resource's latest
+declaration (with `payment-identifier` and whether it is marked required) and a
+census over resources seen in the last 7 days. A declaration is what the seller
+says it supports; it does not show that the seller enforces it.
+
 ### Corrections
 
 A classified row is never edited in place. Two audit tables record changes:

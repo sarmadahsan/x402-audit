@@ -3,6 +3,7 @@
  * official client for the payment, validators, settlement lookup, classifier,
  * and one `calls` row with every piece of evidence.
  */
+import { recordDeclaredExtensions } from "../x402/extensions.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db/index.js";
 import { classify, type Classification } from "../classify.js";
@@ -196,6 +197,10 @@ export async function runPaidCall(i: PaidCallInput): Promise<PaidCallOutput> {
         });
 
     const callId = persistCall(i, intentId, result, quote, classification, validators, settlements, signedAt, startedAt);
+    if (result.quoteResult?.parsed) {
+      const p = result.quoteResult.parsed;
+      recordDeclaredExtensions(i.db, { resourceId: i.resource.id, ts: startedAt, via: "call", envelope: p.envelope, version: p.version });
+    }
     log.info(`call ${intentId.slice(0, 8)} ${i.resource.url} -> ${classification.outcome} [${classification.flags.join(",")}]`);
     return { callId, intentId, result, classification, ...(validators ? { validators } : {}), settlements };
   } catch (e) {

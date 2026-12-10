@@ -13,6 +13,8 @@ import { computeReport, countRate, dollarRate, modeOf } from "../report/compute.
 import { runQuery, SELLER_WINDOW_CALLS, type QueryParams } from "../report/queries.js";
 import { probeReport } from "../probe/report.js";
 import { stressCalls, stressReport } from "../stress/index.js";
+import { overchargesJson, type OverchargeRow } from "./overcharges.js";
+import { extensionsCensus } from "../x402/extensions.js";
 import { AUDIT_SOURCES, CALL_SOURCES, HEADLINE_FAILURE_OUTCOMES, MEASURED_SOURCES } from "../taxonomy.js";
 import { sellerDenominatorCalls, sellerUniverse, SELLER_TARGET_CALLS } from "../buy/allocate.js";
 import { utcDayStart } from "../buy/guard.js";
@@ -382,6 +384,8 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
     tables: stressMd.sections,
     intents: stress.intents,
     calls: stress.calls,
+    // What each resource's latest 402 declares (since 2026-12-10), over resources with a 402 recorded in the last 7 days.
+    extensions_census: extensionsCensus(db, Date.parse(generatedAt) - 7 * 86_400_000),
     verification: {
       usdc_contract: o.network === MAINNET ? "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913" : null,
       how: "For a call, read the transaction in each settlement's tx_hash: the AuthorizationUsed(authorizer, nonce) event in it with nonce equal to the call's signed_nonce is followed at the next log index by the USDC Transfer from that authorizer to the call's pay-to for the call's value. That pair, matched by log position, is the proof of settlement; a transaction can carry two authorizations from one payer, so the sender alone does not say which transfer is this call's. authorizationState(authorizer, signed_nonce) on the USDC contract is only a first check: it turns true once the nonce was consumed, by a settlement or by a cancellation (AuthorizationCanceled), and never turns back, so false proves no settlement and true alone does not prove one. Two settlements on one intent with two different signed nonces are two signatures by the client; one nonce cannot be used twice. The tables' settlements column counts distinct tx_hash per intent.",
@@ -430,6 +434,9 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
     })),
   };
 
+  // ------------------------------------------------------------ overcharges
+  const overcharges = { ...header, ...overchargesJson(q<OverchargeRow>("buy_overcharge_rows"), explorer) };
+
   // ------------------------------------------------------------ write
   const out = resolve(o.outDir);
   const files: Record<string, unknown> = {
@@ -440,6 +447,7 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
     "probe.json": probeJson,
     "candidates.json": candidatesJson,
     "too_expensive.json": tooExpensiveJson,
+    "overcharges.json": overcharges,
   };
   const safeName = (d: string) => d.toLowerCase().replace(/[^a-z0-9.-]/g, "_");
   for (const s of [...main, ...low]) {
@@ -655,8 +663,19 @@ Resources whose quote is above the per-call cap that applies to them (0.10 USDC 
 - Timeout test definitions. An intent is one seller: call 1 is sent with payment and the connection is dropped 2 seconds later, then call 2 retries like a naive client. \`first_call_aborted\` counts intents where the drop actually happened (call 1 ended with an abort or client timeout; a seller that answered within 2 seconds was not aborted). \`settled_despite_abort\` counts intents where call 1 was aborted and a settlement on-chain matches call 1 itself (its own nonce), so a settlement produced by the retry does not count. \`second_settlement_on_retry\` counts intents with a retry and at least two settlements in total.
 - \`tables\`: the stress report's tables (duplicate per resource, timeout per resource, totals) as rows keyed by column header. Its \`settlements\` column counts distinct settlement transactions per intent.
 - \`intents\`: one row per stress intent with the full \`intent\` id (the tables show its first 8 characters as \`intent_short\`), the test, the resource, the number of calls, the distinct settlement transactions and \`double_settled\`. \`unattributed_settlements\` lists settlements matched to the intent but to none of its calls; normally empty.
+- \`extensions_declared\` on each intent (since 2026-12-10): what the resource's latest recorded 402 declared in its top-level \`extensions\`, from our hourly unpaid probe or from the 402 before a paid call: \`keys\` (sorted; [] for a 402 that declares none, which includes every x402 v1 402), \`as_of\` (when that 402 was seen), \`since\` (since when the resource has declared exactly these keys), \`via\` (probe or call), \`x402_version\`, and \`payment_identifier\` (\`declared\`, and \`required\` as the seller marks it, or null). null when no 402 from the resource was recorded since 2026-12-10. A declaration is what the seller says it supports, not proof that it enforces it: these fields cannot tell whether a seller refuses a second settlement on the same id.
+- \`extensions_census\` (since 2026-12-10): over resources whose latest recorded 402 was seen in the 7 days before this export, \`resources\` (how many) and \`declaring\` (per extension key, how many of them declare it).
 - \`calls\` (since 2026-11-25): one row per paid stress call, in call order within the intent. \`signed_nonce\` is the EIP-3009 nonce of the authorization this call signed; \`aborted_by_us\` is whether we dropped the connection (timeout test, call 1); \`settlements\` lists every on-chain settlement matched to the call: \`tx_hash\`, \`log_index\`, \`block_number\`, \`block_at\`, \`to\` (the pay-to that received it), \`value_usdc\`, \`nonce\` (from the AuthorizationUsed event in that transaction, when the lookup saw one), \`source\` (chain, facilitator_header or x402scan) and \`explorer_url\`. Our wallet address is not listed, as nowhere in this export; it is the \`from\` of the transfer in the named transaction.
 - \`verification\`: how to check a row without trusting this file. Open the transaction in a listed \`tx_hash\`: the \`AuthorizationUsed(authorizer, nonce)\` event whose nonce equals the call's \`signed_nonce\` is followed at the next log index by the USDC \`Transfer\` from that authorizer to the call's pay-to for the call's value. That pair, matched by log position, is the proof of settlement; a transaction can carry two authorizations from one payer, so the sender alone does not say which transfer is this call's. \`authorizationState(address authorizer, bytes32 nonce) -> bool\` on the USDC contract is a quick first check, not the proof: it turns true once the nonce was consumed, by a settlement or by a cancellation (\`AuthorizationCanceled\`), and never turns back, so false proves there was no settlement and true alone does not prove one. Two settlements on one intent with two different \`signed_nonce\` values are two signatures by the client (the duplicate the test measures); one nonce can never be used twice, so a row claiming that would be a counting error, not a settlement.
+
+## overcharges.json
+Since 2026-12-10. Every paid overcharge row in the sellers' measured series (scheduled, breadth and audit purchases: the rows behind each seller's overcharge count in sellers.json, corrections applied), oldest first, so the count can be re-cut per row. summary.json \`failures_by_type\` counts scheduled and breadth purchases only and leaves young candidate sellers out, so it can be smaller.
+What a row compares: the amount the seller's 402 asked in that attempt against the reference price. The amount asked is what was signed and settled (under \`exact\` with EIP-3009 the signature fixes the value), so a row says the 402 asked more than the reference, never that the seller took more than it quoted.
+- \`summary\`: \`overcharges\`; two cuts, \`stale_listing\` (rows where the Bazaar really listed the lower price when we bought, because the seller raised its price without re-registering) and \`excluding_stale_listing\`; \`by_reference_read\` and \`by_scheme\` counts.
+- \`rows[]\`: \`timestamp\`, \`seller\`, \`resource\`, \`method\`, \`source\`, \`scheme\` (from the 402 requirement that was paid), \`network\`, \`quote_usdc\`, \`reference_price_usdc\`, \`ratio\` (quote / reference), \`reference_source\` (bazaar, modal_7d or first_seen), \`reference_read\`, \`reference_as_of\`, \`reference_digest\`, \`stale_listing\`, \`settlement_tx_hash\`, \`basescan_url\`.
+- \`reference_read\`, a closed set: \`pre_purchase\` (the seller's Bazaar entry was re-read just before the purchase), \`snapshot\` (that re-read failed or did not find the entry, so the last stored entry was used), \`daily_crawl\` (bought before the pre-purchase re-read existed, 2026-11-01 18:36 UTC: the daily crawl's entry), \`unrecorded\` (bought after the re-read existed but before 2026-12-10, when it began to be recorded per call: either of the first two), \`corrected\` (the reference was replaced by a correction; see the seller's evidence file), \`probe_history\` (no Bazaar listing: the reference is the modal or first quote our probes saw).
+- \`reference_as_of\`: the Bazaar entry's own \`lastUpdated\` (the time of the resource's last settlement before ours), for rows read since 2026-12-10, else null.
+- \`reference_digest\`: SHA-256 (hex) of the Bazaar entry the quote was judged against, as UTF-8 JSON text exactly as the harness stored it (the parsed entry re-serialised with its key order kept), for rows read since 2026-12-10, else null. A Bazaar entry is rewritten in place at every settlement, so a timestamp says when it was read and the digest says what it said; the harness keeps the document itself next to the call.
 
 ## probe.json
 - \`summary\`: probe rounds, probes, outcomes, and price event counts (price discrimination, pay-to changes, quote drift).
