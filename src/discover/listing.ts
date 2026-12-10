@@ -36,6 +36,11 @@ export interface ListingRefreshResult {
   lastUpdated?: string;
   pages: number;
   reason?: string;
+  /**
+   * The target entry itself was in what we read (fetched now, or in this run's page cache): when that read began, ms.
+   * Absent when the entry was not seen, including `unchanged` inferred from older entries, where the snapshot stands.
+   */
+  entryReadAt?: number;
 }
 
 interface PageCache {
@@ -163,7 +168,7 @@ export async function refreshListing(db: Db, o: RefreshListingOptions): Promise<
         const after = (db.prepare("SELECT declared_price_atomic FROM resources WHERE id = ?").get(row.id) as { declared_price_atomic: string | null }).declared_price_atomic;
         const sel = selectAccept(hit.accepts, o.network ?? MAINNET);
         if (!sel) return finish("not_listed", { reason: "entry has no Base exact option", ...(hit.lastUpdated ? { lastUpdated: hit.lastUpdated } : {}) });
-        const r = finish(after !== previous ? "updated" : "unchanged", { amountAtomic: sel.amount, ...(hit.lastUpdated ? { lastUpdated: hit.lastUpdated } : {}) });
+        const r = finish(after !== previous ? "updated" : "unchanged", { amountAtomic: sel.amount, entryReadAt: c.fetchedAt, ...(hit.lastUpdated ? { lastUpdated: hit.lastUpdated } : {}) });
         if (r.status === "updated") o.log?.info(`listing refreshed: resource ${row.id} ${row.url} listed ${previous ?? "-"} -> ${sel.amount} (Bazaar lastUpdated ${hit.lastUpdated ?? "?"})`);
         return r;
       }

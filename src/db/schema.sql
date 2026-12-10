@@ -485,3 +485,35 @@ CREATE TABLE IF NOT EXISTS probe_archives (
   archived_at INTEGER NOT NULL,
   trimmed_at  INTEGER
 );
+
+-- The reference a buy row was judged against, as read at purchase time (since 2026-12-10, x402-foundation/x402#4367).
+-- read_via: pre_purchase (the Bazaar entry was re-read just before the purchase) or snapshot (the re-read failed or was
+-- skipped, so the last stored entry was used). document_json is the Bazaar entry compared against, exactly as stored in
+-- resources.raw_json at that moment; document_sha256 is the SHA-256 of that text, so a re-run can prove the reference
+-- without re-fetching an entry the Bazaar has since rewritten. listing_last_updated is the entry's own lastUpdated.
+-- Rows exist only for calls whose reference_source is bazaar.
+CREATE TABLE IF NOT EXISTS call_references (
+  call_id              INTEGER PRIMARY KEY REFERENCES calls(id),
+  read_via             TEXT NOT NULL,   -- pre_purchase | snapshot | capture_failed
+  read_at              INTEGER,         -- when the entry was fetched (pre_purchase only)
+  listing_last_updated TEXT,
+  document_sha256      TEXT,            -- null only for capture_failed
+  document_json        TEXT,
+  recorded_at          INTEGER NOT NULL
+);
+
+-- The top-level `extensions` a resource's 402 declared (since 2026-12-10, x402-foundation/x402#4367), from unpaid probes
+-- and from the 402 that precedes each paid call. One row per run of identical declarations: a 402 declaring the same
+-- keys as the resource's latest row only moves last_seen_ts; a different set opens a new row. keys_json is the sorted
+-- key list ([] for a 402 that declares none, which includes every v1 402); extensions_json the object, capped at 16 KB.
+CREATE TABLE IF NOT EXISTS declared_extensions (
+  id              INTEGER PRIMARY KEY,
+  resource_id     INTEGER NOT NULL REFERENCES resources(id),
+  keys_json       TEXT NOT NULL,
+  extensions_json TEXT,
+  x402_version    INTEGER,
+  first_seen_ts   INTEGER NOT NULL,
+  last_seen_ts    INTEGER NOT NULL,
+  last_via        TEXT NOT NULL         -- probe | call
+);
+CREATE INDEX IF NOT EXISTS declared_extensions_resource ON declared_extensions(resource_id, last_seen_ts);

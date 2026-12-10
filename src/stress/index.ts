@@ -11,6 +11,7 @@
  *
  * Caps: every call is checked against per-seller-per-day, per-day and STRESS_MAX_TOTAL_USD before signing.
  */
+import { latestDeclaredExtensions, type DeclaredExtensions } from "../x402/extensions.js";
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db/index.js";
 import { atomicToUsd, isExcluded, type Caps, type ExcludeConfig } from "../config/index.js";
@@ -406,6 +407,8 @@ export interface StressIntentRecord {
   /** Distinct settlement transactions for the intent, however they were attributed to its calls. */
   settlements: number;
   double_settled: boolean;
+  /** What the resource's latest recorded 402 declares (since 2026-12-10), or null when none was recorded. */
+  extensions_declared: DeclaredExtensions | null;
   /** Settlements matched to the intent but to none of its calls. Empty when every settlement has its call. */
   unattributed_settlements: StressSettlementRecord[];
 }
@@ -422,10 +425,10 @@ const epochIso = (v: number | null | undefined): string | null => (v ? new Date(
  * transfer in the named transaction. `explorer` is the transaction URL prefix for the network.
  */
 export function stressCalls(db: Db, explorer: string): { intents: StressIntentRecord[]; calls: StressCallRecord[] } {
-  type CallRow = { id: number; intent_id: string; url: string; ts: number; error: string | null; paid: number; amount_paid_atomic: string | null; quote_pay_to: string | null; nonce: string | null; outcome: string | null; source: string };
+  type CallRow = { id: number; intent_id: string; resource_id: number; url: string; ts: number; error: string | null; paid: number; amount_paid_atomic: string | null; quote_pay_to: string | null; nonce: string | null; outcome: string | null; source: string };
   const rows = db
     .prepare(
-      `SELECT c.id, c.intent_id, r.url, c.ts, c.error, c.paid, c.amount_paid_atomic, c.quote_pay_to, c.nonce, c.outcome, c.source
+      `SELECT c.id, c.intent_id, c.resource_id, r.url, c.ts, c.error, c.paid, c.amount_paid_atomic, c.quote_pay_to, c.nonce, c.outcome, c.source
        FROM calls c JOIN resources r ON r.id = c.resource_id
        WHERE c.source IN ('stress_duplicate', 'stress_timeout') ORDER BY c.id`,
     )
@@ -481,6 +484,7 @@ export function stressCalls(db: Db, explorer: string): { intents: StressIntentRe
       calls: seq.get(k) ?? 0,
       settlements: n,
       double_settled: n > 1,
+      extensions_declared: latestDeclaredExtensions(db, c.resource_id),
       unattributed_settlements: (unattributed.all(c.intent_id) as SettlementRow[]).map(record),
     });
   }

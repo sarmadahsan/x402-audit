@@ -3,6 +3,8 @@
  * official client for the payment, validators, settlement lookup, classifier,
  * and one `calls` row with every piece of evidence.
  */
+import { recordDeclaredExtensions } from "../x402/extensions.js";
+import { recordCallReference, type ReferenceEvidence } from "../buy/reference.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db/index.js";
 import { classify, type Classification } from "../classify.js";
@@ -45,6 +47,8 @@ export interface PaidCallInput {
   clientIdentity?: string;
   /** Reference price in atomic units and where it came from; undefined when we have none. */
   reference?: { amountAtomic: string; source: ReferenceSource };
+  /** The Bazaar entry the reference came from, kept with the call row in the same transaction. */
+  referenceEvidence?: ReferenceEvidence;
   /** Per-call cap in atomic units; the quote is refused (not signed) above this. */
   perCallCapAtomic: bigint;
   service?: ServiceConfig;
@@ -114,6 +118,12 @@ export async function runPaidCall(i: PaidCallInput): Promise<PaidCallOutput> {
       },
     },
   );
+
+  // What the 402 declared, recorded before anything below can throw (a malformed amount makes classify throw).
+  if (result.quoteResult?.parsed) {
+    const p = result.quoteResult.parsed;
+    recordDeclaredExtensions(i.db, { resourceId: i.resource.id, ts: startedAt, via: "call", envelope: p.envelope, version: p.version });
+  }
 
   try {
     const quote = result.quote ?? quoteSeen;
@@ -264,6 +274,7 @@ function persistCall(
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
     for (const s of settlements) si.run(callId, intentId, s.txHash, s.logIndex ?? 0, s.blockNumber ?? null, s.blockTs ?? null, s.from, s.to, s.valueAtomic, s.nonce ?? null, s.source, Date.now());
+    if (i.referenceEvidence) recordCallReference(db, callId, i.referenceEvidence, Date.now());
     return callId;
   });
   return insert();
