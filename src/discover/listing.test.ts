@@ -56,7 +56,7 @@ describe("refreshListing", () => {
     const db = seed();
     const m = merchant([item("https://api.seller.example/api/macro", "2000", "2026-10-25T08:48:11.000Z"), item("https://api.seller.example/api/other", "2000", "2026-10-25T07:00:00.000Z"), item("https://api.seller.example/api/qr", "1000", "2026-10-24T01:40:00.000Z")]);
     const r = await refreshListing(db, { resourceId: 1, now: NOW, fetchImpl: m.fetchImpl });
-    expect(r).toMatchObject({ status: "updated", resourceId: 1, payTo: PAY, amountAtomic: "2000", previousAmountAtomic: "1000", lastUpdated: "2026-10-25T08:48:11.000Z", pages: 1 });
+    expect(r).toMatchObject({ status: "updated", resourceId: 1, payTo: PAY, amountAtomic: "2000", previousAmountAtomic: "1000", lastUpdated: "2026-10-25T08:48:11.000Z", pages: 1, entryReadAt: NOW });
     expect(db.prepare("SELECT declared_price_atomic, json_extract(raw_json, '$.lastUpdated') lu FROM resources WHERE id = 1").get()).toEqual({ declared_price_atomic: "2000", lu: "2026-10-25T08:48:11.000Z" });
     const ev = db.prepare("SELECT resource_id, kind, old_value, new_value, details_json FROM price_events").all() as { resource_id: number; kind: string; old_value: string; new_value: string; details_json: string }[];
     expect(ev).toHaveLength(1);
@@ -72,10 +72,20 @@ describe("refreshListing", () => {
     const m = merchant(entries);
     const r = await refreshListing(db, { resourceId: 2, now: NOW, fetchImpl: m.fetchImpl });
     expect(r).toMatchObject({ status: "unchanged", amountAtomic: "1000", pages: 1 });
+    expect(r.entryReadAt).toBe(NOW); // the entry itself was in the page
     expect(m.urls).toHaveLength(1);
     // The rewritten sibling seen on the way was refreshed too.
     expect(db.prepare("SELECT declared_price_atomic FROM resources WHERE id = 1").get()).toEqual({ declared_price_atomic: "2000" });
     expect((db.prepare("SELECT COUNT(*) n FROM price_events WHERE kind = ?").get(LISTING_CHANGED) as { n: number }).n).toBe(1);
+  });
+
+  it("an unchanged inferred from older entries, with the target not seen, carries no read time", async () => {
+    const db = seed();
+    const m = merchant([item("https://api.seller.example/api/macro", "2000", "2026-10-25T08:48:11.000Z"), item("https://api.seller.example/api/other", "2000", "2026-10-16T00:00:00.000Z")]);
+    const r = await refreshListing(db, { resourceId: 2, now: NOW, fetchImpl: m.fetchImpl });
+    expect(r).toMatchObject({ status: "unchanged", amountAtomic: "1000", pages: 1 });
+    // Not read: the snapshot stands, so the buy runner must not call this a pre-purchase read.
+    expect(r.entryReadAt).toBeUndefined();
   });
 
   it("pages until the entry is found, and reports an entry that is no longer listed", async () => {

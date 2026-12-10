@@ -334,7 +334,7 @@ export const QUERIES = {
       CASE WHEN json_valid(c.quote_requirements_json) THEN json_extract(c.quote_requirements_json, '$.scheme') END AS scheme,
       c.quote_network AS network,
       b.quote_amount_atomic AS quote_atomic, b.reference_price_atomic AS reference_atomic, c.reference_source AS reference_source,
-      cr.read_via AS read_via, cr.listing_last_updated AS listing_last_updated, cr.document_sha256 AS document_sha256,
+      cr.read_via AS read_via, cr.read_at AS read_at, cr.listing_last_updated AS listing_last_updated, cr.document_sha256 AS document_sha256,
       EXISTS (SELECT 1 FROM corrections k WHERE k.call_id = c.id AND k.kind = 'stale_listing') AS stale_listing,
       EXISTS (SELECT 1 FROM corrections k WHERE k.call_id = c.id AND k.kind = 'reference_price') AS reference_corrected,
       COALESCE(c.settlement_tx_hash, (SELECT st.tx_hash FROM settlements st WHERE st.call_id = c.id ORDER BY st.id LIMIT 1)) AS tx_hash

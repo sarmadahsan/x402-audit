@@ -494,10 +494,11 @@ CREATE TABLE IF NOT EXISTS probe_archives (
 -- Rows exist only for calls whose reference_source is bazaar.
 CREATE TABLE IF NOT EXISTS call_references (
   call_id              INTEGER PRIMARY KEY REFERENCES calls(id),
-  read_via             TEXT NOT NULL,
+  read_via             TEXT NOT NULL,   -- pre_purchase | snapshot | capture_failed
+  read_at              INTEGER,         -- when the entry was fetched (pre_purchase only)
   listing_last_updated TEXT,
-  document_sha256      TEXT NOT NULL,
-  document_json        TEXT NOT NULL,
+  document_sha256      TEXT,            -- null only for capture_failed
+  document_json        TEXT,
   recorded_at          INTEGER NOT NULL
 );
 

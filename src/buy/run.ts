@@ -21,7 +21,7 @@ import { runPaidCall, type SettlementLookup } from "../pipeline/paidCall.js";
 import { haltRequested } from "../safety.js";
 import type { Payer } from "../x402/pay.js";
 import type { BuyPlan, PlanAllocation } from "./plan.js";
-import { listingDocument, recordCallReference, referencePriceFor, type ReferenceReadVia } from "./reference.js";
+import { listingDocument, referencePriceFor, type ReferenceEvidence } from "./reference.js";
 import { ListingCache, refreshListing, type ListingRefreshStatus } from "../discover/listing.js";
 import { loadServiceConfigs, serviceLookup, type ServiceLookup } from "./services.js";
 import {
@@ -308,17 +308,23 @@ export async function runBuy(db: Db, o: RunBuyOptions): Promise<BuyStats> {
         }
         payer = chosen;
       }
-      let readVia: ReferenceReadVia = "snapshot";
+      let readVia: ReferenceEvidence["readVia"] = "snapshot";
+      let readAt: number | null = null;
       if (!o.dryRun && (o.refreshListings ?? true)) {
         // The listing at purchase time, not the crawl's snapshot: the Bazaar rewrites an entry at every settlement.
         const lr = await refreshListing(db, { resourceId: a.resourceId, now: realNow(), cache: listingCache, network: o.network, log: L, ...(o.listingFetch ? { fetchImpl: o.listingFetch } : {}) });
         stats.listingRefresh = { ...(stats.listingRefresh ?? {}), [lr.status]: ((stats.listingRefresh ?? {})[lr.status] ?? 0) + 1 };
         if (lr.payTo) payToOf.set(a.resourceId, lr.payTo);
-        if (lr.status === "updated" || lr.status === "unchanged") readVia = "pre_purchase";
+        // pre_purchase only when the entry itself was read; "unchanged" inferred from older entries keeps the snapshot.
+        if ((lr.status === "updated" || lr.status === "unchanged") && lr.entryReadAt !== undefined) {
+          readVia = "pre_purchase";
+          readAt = lr.entryReadAt;
+        }
       }
       const reference = referencePriceFor(db, a.resourceId, t);
       // The exact entry the quote is judged against, kept with the call so the reference can be proven later.
-      const referenceDoc = reference?.source === REFERENCE_SOURCES.BAZAAR ? listingDocument(db, a.resourceId) : undefined;
+      const referenceEvidence: ReferenceEvidence | undefined =
+        reference?.source === REFERENCE_SOURCES.BAZAAR ? { readVia, readAt, doc: listingDocument(db, a.resourceId) } : undefined;
       const seq = stats.schedule.length + 1;
       stats.schedule.push({ seq, at: t, resourceId: a.resourceId, sellerId: a.sellerId, url: a.url, wallet: payer.address });
       pick.lastAt = t;
@@ -360,6 +366,7 @@ export async function runBuy(db: Db, o: RunBuyOptions): Promise<BuyStats> {
         source,
         resource: { id: a.resourceId, sellerId: a.sellerId, url: urlWithExampleQuery(a.url, a.inputJson ?? null), method: a.method, ...requestBodyFor(a.method, a.inputJson ?? null) },
         ...(reference ? { reference } : {}),
+        ...(referenceEvidence ? { referenceEvidence } : {}),
         perCallCapAtomic: caps.perCallAtomic,
         ...(service ? { service } : {}),
         defaultMaxTimeoutSeconds,
@@ -371,7 +378,6 @@ export async function runBuy(db: Db, o: RunBuyOptions): Promise<BuyStats> {
         priceDiscrimination: priceEventFlag(db, a.resourceId, "price_discrimination", t),
         now: realNow,
       });
-      if (referenceDoc) recordCallReference(db, out.callId, readVia, referenceDoc, realNow());
       stats.calls++;
       stats.callIds.push(out.callId);
       // Our own settlement rewrites the seller's Bazaar entries: the next lookup for this pay-to must not reuse the pages.

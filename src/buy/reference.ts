@@ -43,7 +43,22 @@ export function referencePriceFor(db: Db, resourceId: number, now: number): { am
  * was re-read just before the purchase (refreshListing found it), `snapshot` when that re-read failed, was skipped or
  * did not find the entry, so the last stored entry was used.
  */
-export type ReferenceReadVia = "pre_purchase" | "snapshot";
+/**
+ * How the Bazaar entry a purchase was judged against was read. `pre_purchase`: the refresh just before the purchase
+ * found the entry (fetched then, or in the same run's page cache, which lives at most a minute and is dropped after each
+ * of our settlements to that pay-to). `snapshot`: the refresh failed or did not find the entry, so the stored one was
+ * used. `capture_failed`: the entry could not be kept with the call (recorded so the loss is visible, never silent).
+ */
+export type ReferenceReadVia = "pre_purchase" | "snapshot" | "capture_failed";
+
+/** What a purchase was judged against, written in the same transaction as the call row. */
+export interface ReferenceEvidence {
+  readVia: "pre_purchase" | "snapshot";
+  /** When the entry was fetched from the Bazaar (pre_purchase only), ms since epoch. */
+  readAt: number | null;
+  /** The stored entry; undefined when it could not be read, which is recorded as capture_failed. */
+  doc: ListingDocument | undefined;
+}
 
 export interface ListingDocument {
   /** The Bazaar entry exactly as stored in resources.raw_json. */
@@ -68,13 +83,22 @@ export function listingDocument(db: Db, resourceId: number): ListingDocument | u
   return { json: r.raw_json, sha256: createHash("sha256").update(r.raw_json, "utf8").digest("hex"), lastUpdated };
 }
 
-/** Record the reference document a call was judged against. Never throws: bookkeeping must not stop a purchase. */
-export function recordCallReference(db: Db, callId: number, readVia: ReferenceReadVia, doc: ListingDocument, now: number): void {
+/**
+ * Record the reference document a call was judged against. Called inside the call's own insert transaction, so the
+ * evidence and the call row commit together. Never throws: when the document cannot be written, a capture_failed row
+ * is attempted instead, so the export can tell lost evidence from purchases made before it was recorded.
+ */
+export function recordCallReference(db: Db, callId: number, ev: ReferenceEvidence, now: number): void {
+  const ins = "INSERT OR IGNORE INTO call_references (call_id, read_via, read_at, listing_last_updated, document_sha256, document_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)";
   try {
-    db.prepare(
-      "INSERT OR IGNORE INTO call_references (call_id, read_via, listing_last_updated, document_sha256, document_json, recorded_at) VALUES (?, ?, ?, ?, ?, ?)",
-    ).run(callId, readVia, doc.lastUpdated, doc.sha256, doc.json, now);
+    if (!ev.doc) throw new Error("no stored listing document");
+    const doc = ev.doc;
+    db.transaction(() => db.prepare(ins).run(callId, ev.readVia, ev.readAt, doc.lastUpdated, doc.sha256, doc.json, now))();
   } catch {
-    // bookkeeping only
+    try {
+      db.prepare(ins).run(callId, "capture_failed", ev.readAt, null, null, null, now);
+    } catch {
+      // bookkeeping only: a purchase is never stopped by its evidence
+    }
   }
 }

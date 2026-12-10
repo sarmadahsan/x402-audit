@@ -78,21 +78,36 @@ less would need a second comparison (settled against the accepted offer); every
 row so far is `exact`, and overcharges.json carries `scheme` per row.
 
 Since 2026-12-10 each purchase judged against the Bazaar keeps the entry it was
-judged against in `call_references`: `read_via` (`pre_purchase` when the re-read
-found the entry, `snapshot` when it failed or did not), the entry's own
-`lastUpdated`, the entry text exactly as stored in `resources.raw_json`, and its
-SHA-256. An entry is rewritten in place at every settlement, so a timestamp says
-when it was read and the digest says what it said. The export publishes every
-overcharge row with these fields in overcharges.json; rows from before have no
-document and are labelled `daily_crawl` (before the re-read existed) or
-`unrecorded` (after it, before it was recorded).
+judged against in `call_references`, written in the same transaction as the
+call row: `read_via` (`pre_purchase` when the re-read found the entry itself,
+fetched then or from the same run's page cache of at most a minute; `snapshot`
+when the re-read failed or did not find it; `capture_failed` when the entry
+could not be stored), `read_at` (when the entry was fetched, pre_purchase only),
+the entry's own `lastUpdated`, the entry text exactly as stored in
+`resources.raw_json`, and its SHA-256. `lastUpdated` is when the Bazaar last
+changed the entry, not when we read it; `read_at` is when we read it. An entry
+is rewritten in place at every settlement, so the digest says what it said.
+
+overcharges.json publishes, per overcharge row, the read category
+(`reference_read`), `lastUpdated` (`reference_as_of`), `read_at`
+(`reference_read_at`) and the digest (`reference_digest`). It does not publish
+the entry text; the digest lets anyone holding a copy of the entry check it.
+Rows from before 2026-12-10 have no stored entry and are labelled `daily_crawl`
+(before the re-read existed) or `unrecorded` (after it, before it was recorded).
 
 ### Declared extensions
 
 Since 2026-12-10 every parsed 402, from an unpaid probe or the one before a paid
 call, records the top-level `extensions` keys it declares in
-`declared_extensions` (one row per run of identical declarations; [] for none,
-which includes every v1 402). stress.json shows each stress resource's latest
+`declared_extensions`. Rows group runs of the same key set, not of identical
+declarations: a change of value under the same keys (for example
+`payment-identifier.info.required` turning true) updates the row's stored
+object and does not start a new row; the stored object, version and source are
+always those of the newest observation. [] means a 402 that declares none,
+which includes every v1 402 (x402 v1 has no extensions, whatever its body
+holds). A v2 402 whose PAYMENT-REQUIRED header cannot be decoded is not
+recorded. Extension names are seller text: the export publishes only short
+plain names and counts any other as `(other)`. stress.json shows each stress resource's latest
 declaration (with `payment-identifier` and whether it is marked required) and a
 census over resources seen in the last 7 days. A declaration is what the seller
 says it supports; it does not show that the seller enforces it.

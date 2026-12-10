@@ -9,16 +9,35 @@ import type { Db } from "../db/index.js";
 export const EXTENSIONS_JSON_MAX = 16 * 1024;
 export type ExtensionsVia = "probe" | "call";
 
-/** The top-level extensions object of a parsed 402 envelope, or {} when there is none (every v1 402). */
+/** The top-level extensions object of a parsed 402 envelope, or {} when there is none. */
 export function extensionsOf(envelope: unknown): Record<string, unknown> {
-  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) return {};
+  if (!isPlainObject(envelope)) return {};
   const ext = (envelope as { extensions?: unknown }).extensions;
-  return ext && typeof ext === "object" && !Array.isArray(ext) ? (ext as Record<string, unknown>) : {};
+  return isPlainObject(ext) ? (ext as Record<string, unknown>) : {};
+}
+
+function isPlainObject(v: unknown): v is object {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
 /**
- * Record what one 402 declared. Same key set as the resource's latest row: only last_seen_ts (and the object) move.
- * Otherwise a new row. Never throws: a bookkeeping failure must not stop a probe or a purchase.
+ * Extension names are seller text. What the export publishes is limited to short names of letters, digits and `._:-`
+ * (40 characters at most, so no name can carry an address); anything else is counted as OTHER_EXTENSION.
+ */
+export const OTHER_EXTENSION = "(other)";
+const PUBLISHABLE_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,39}$/;
+export function publishableExtensionKey(k: string): string {
+  return PUBLISHABLE_KEY.test(k) ? k : OTHER_EXTENSION;
+}
+
+/**
+ * Record what one 402 declared. Rows group runs of the same key set: a 402 with the resource's latest key set extends
+ * that row (a change of value under the same keys, e.g. payment-identifier's `required`, updates the row's object), any
+ * other key set starts a new row. The stored object, version and source always belong to the newest observation, so an
+ * older observation recorded late (a paid call that started before a probe but finished after it) does not replace them.
+ * x402 v1 has no extensions: a v1 402 is recorded as declaring none, whatever its body holds. A v2 402 whose
+ * PAYMENT-REQUIRED header could not be decoded is not recorded at all. Never throws: a bookkeeping failure must not
+ * stop a probe or a purchase.
  */
 export function recordDeclaredExtensions(
   db: Db,
@@ -26,16 +45,26 @@ export function recordDeclaredExtensions(
 ): void {
   try {
     if (r.version === null) return; // not a parsed 402
-    const ext = extensionsOf(r.envelope);
+    if (r.version !== 1 && !isPlainObject(r.envelope)) return; // header present but unreadable: no declaration seen
+    const ext = r.version === 1 ? {} : extensionsOf(r.envelope);
     const keys = JSON.stringify(Object.keys(ext).sort());
     let json: string | null = JSON.stringify(ext);
     if (json.length > EXTENSIONS_JSON_MAX) json = null;
     const last = db
-      .prepare("SELECT id, keys_json FROM declared_extensions WHERE resource_id = ? ORDER BY last_seen_ts DESC, id DESC LIMIT 1")
-      .get(r.resourceId) as { id: number; keys_json: string } | undefined;
+      .prepare("SELECT id, keys_json, last_seen_ts FROM declared_extensions WHERE resource_id = ? ORDER BY last_seen_ts DESC, id DESC LIMIT 1")
+      .get(r.resourceId) as { id: number; keys_json: string; last_seen_ts: number } | undefined;
+    // Older than what we already hold, with other keys: it cannot be placed in the run history without guessing. Drop it.
+    if (last && last.keys_json !== keys && r.ts < last.last_seen_ts) return;
     if (last && last.keys_json === keys) {
-      db.prepare("UPDATE declared_extensions SET last_seen_ts = MAX(last_seen_ts, ?), extensions_json = ?, x402_version = ?, last_via = ? WHERE id = ?")
-        .run(r.ts, json, r.version, r.via, last.id);
+      db.prepare(
+        `UPDATE declared_extensions SET
+           extensions_json = CASE WHEN @ts >= last_seen_ts THEN @json ELSE extensions_json END,
+           x402_version    = CASE WHEN @ts >= last_seen_ts THEN @version ELSE x402_version END,
+           last_via        = CASE WHEN @ts >= last_seen_ts THEN @via ELSE last_via END,
+           first_seen_ts   = MIN(first_seen_ts, @ts),
+           last_seen_ts    = MAX(last_seen_ts, @ts)
+         WHERE id = @id`,
+      ).run({ ts: r.ts, json, version: r.version, via: r.via, id: last.id });
     } else {
       db.prepare("INSERT INTO declared_extensions (resource_id, keys_json, extensions_json, x402_version, first_seen_ts, last_seen_ts, last_via) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(r.resourceId, keys, json, r.version, r.ts, r.ts, r.via);
@@ -63,9 +92,10 @@ export function latestDeclaredExtensions(db: Db, resourceId: number): DeclaredEx
     .prepare("SELECT keys_json, extensions_json, x402_version, first_seen_ts, last_seen_ts, last_via FROM declared_extensions WHERE resource_id = ? ORDER BY last_seen_ts DESC, id DESC LIMIT 1")
     .get(resourceId) as { keys_json: string; extensions_json: string | null; x402_version: number | null; first_seen_ts: number; last_seen_ts: number; last_via: ExtensionsVia } | undefined;
   if (!row) return null;
-  const keys = JSON.parse(row.keys_json) as string[];
+  const raw = JSON.parse(row.keys_json) as string[];
+  const keys = [...new Set(raw.map(publishableExtensionKey))].sort();
   let required: boolean | null = null;
-  if (keys.includes("payment-identifier") && row.extensions_json) {
+  if (raw.includes("payment-identifier") && row.extensions_json) {
     const pi = (JSON.parse(row.extensions_json) as Record<string, { info?: { required?: unknown } }>)["payment-identifier"];
     if (typeof pi?.info?.required === "boolean") required = pi.info.required;
   }
@@ -88,7 +118,11 @@ export function extensionsCensus(db: Db, since: number): { resources: number; de
          AND d.last_seen_ts >= ?`,
     )
     .all(since) as { keys_json: string }[];
-  const declaring: Record<string, number> = {};
-  for (const r of rows) for (const k of JSON.parse(r.keys_json) as string[]) declaring[k] = (declaring[k] ?? 0) + 1;
-  return { resources: rows.length, declaring: Object.fromEntries(Object.entries(declaring).sort(([a], [b]) => a.localeCompare(b))) };
+  // A Map, not an object: extension names are seller text and may be `__proto__` or `constructor`.
+  const declaring = new Map<string, number>();
+  for (const r of rows) {
+    const keys = new Set((JSON.parse(r.keys_json) as string[]).map(publishableExtensionKey));
+    for (const k of keys) declaring.set(k, (declaring.get(k) ?? 0) + 1);
+  }
+  return { resources: rows.length, declaring: Object.fromEntries([...declaring].sort(([a], [b]) => a.localeCompare(b))) };
 }

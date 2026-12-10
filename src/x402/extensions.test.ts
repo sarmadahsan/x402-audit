@@ -1,7 +1,7 @@
 /** Declared 402 extensions (src/x402/extensions.ts): one row per run of identical declarations, never throws. */
 import { describe, expect, it } from "vitest";
 import { openDb } from "../db/index.js";
-import { extensionsCensus, extensionsOf, latestDeclaredExtensions, recordDeclaredExtensions } from "./extensions.js";
+import { OTHER_EXTENSION, extensionsCensus, extensionsOf, latestDeclaredExtensions, recordDeclaredExtensions } from "./extensions.js";
 
 function db2() {
   const db = openDb(":memory:");
@@ -50,5 +50,47 @@ describe("declared extensions", () => {
     recordDeclaredExtensions(db, { resourceId: 2, ts: 6000, via: "probe", version: 2, envelope: { extensions: { bazaar: {} } } });
     recordDeclaredExtensions(db, { resourceId: 3, ts: 100, via: "probe", version: 2, envelope: { extensions: { bazaar: {} } } });
     expect(extensionsCensus(db, 4000)).toEqual({ resources: 2, declaring: { bazaar: 2, "payment-identifier": 1 } });
+  });
+
+  it("v1 bodies never declare, whatever they hold; an undecodable v2 header records nothing", () => {
+    const db = db2();
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 1000, via: "probe", version: 2, envelope: { extensions: { "payment-identifier": PI } } });
+    // PAYMENT-REQUIRED: ! decodes to nothing; parse402 hands back the raw header string.
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 2000, via: "probe", version: 2, envelope: "!" });
+    expect(latestDeclaredExtensions(db, 1)).toMatchObject({ keys: ["payment-identifier"], as_of: new Date(1000).toISOString() });
+    recordDeclaredExtensions(db, { resourceId: 2, ts: 1000, via: "probe", version: 1, envelope: { x402Version: 1, accepts: [], extensions: { "payment-identifier": PI } } });
+    expect(latestDeclaredExtensions(db, 2)).toMatchObject({ keys: [], payment_identifier: { declared: false, required: null } });
+  });
+
+  it("an older observation recorded late never replaces the newer one's values", () => {
+    const db = db2();
+    const piReq = (required: boolean) => ({ extensions: { "payment-identifier": { info: { required } } } });
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 2000, via: "probe", version: 2, envelope: piReq(true) });
+    // A paid call that started at 1000 finishes after the probe at 2000.
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 1000, via: "call", version: 2, envelope: piReq(false) });
+    expect(latestDeclaredExtensions(db, 1)).toMatchObject({ as_of: new Date(2000).toISOString(), since: new Date(1000).toISOString(), via: "probe", payment_identifier: { declared: true, required: true } });
+    // Late, with other keys: dropped rather than placed out of order.
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 1500, via: "call", version: 2, envelope: { extensions: { bazaar: {} } } });
+    expect(db.prepare("SELECT COUNT(*) n FROM declared_extensions").get()).toEqual({ n: 1 });
+    // Newer with the same keys and a new value: the value moves with the timestamp.
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 3000, via: "call", version: 2, envelope: piReq(false) });
+    expect(latestDeclaredExtensions(db, 1)).toMatchObject({ as_of: new Date(3000).toISOString(), via: "call", payment_identifier: { required: false } });
+  });
+
+  it("counts seller-chosen names that collide with object keys, and publishes only short plain names", () => {
+    const db = db2();
+    // JSON.parse keeps "__proto__" as an own key, as a decoded seller header would.
+    const env = { extensions: JSON.parse('{"constructor":{},"toString":{},"__proto__":{},"bazaar":{},"' + "x".repeat(41) + '":{},"0x' + "a".repeat(40) + '":{}}') as Record<string, unknown> };
+    recordDeclaredExtensions(db, { resourceId: 1, ts: 1000, via: "probe", version: 2, envelope: env });
+    recordDeclaredExtensions(db, { resourceId: 2, ts: 1000, via: "probe", version: 2, envelope: env });
+    const c = extensionsCensus(db, 0);
+    expect(c.resources).toBe(2);
+    expect(Object.entries(c.declaring)).toEqual(
+      // __proto__ and the two over-long names are not short plain names: one (other) per resource.
+      [[OTHER_EXTENSION, 2], ["bazaar", 2], ["constructor", 2], ["toString", 2]],
+    );
+    for (const v of Object.values(c.declaring)) expect(typeof v).toBe("number");
+    expect(JSON.stringify(c)).not.toContain("a".repeat(40));
+    expect(latestDeclaredExtensions(db, 1)!.keys).toContain(OTHER_EXTENSION);
   });
 });
