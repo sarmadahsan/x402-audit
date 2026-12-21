@@ -108,6 +108,11 @@ describe("runProbeRound against the mock seller", () => {
       expect(r.reference_source).toBe("bazaar");
     }
     expect(JSON.parse(rows[0]?.request_headers_json ?? "{}")["user-agent"]).toContain("x402-audit");
+    // Every parsed 402 records what the seller declares; identical declarations are one row.
+    const ext = db.prepare("SELECT keys_json, last_via FROM declared_extensions WHERE resource_id = ?").all(ids["/ok"]) as { keys_json: string; last_via: string }[];
+    expect(ext).toHaveLength(1);
+    expect(ext[0]!.last_via).toBe("probe");
+    expect(Array.isArray(JSON.parse(ext[0]!.keys_json))).toBe(true);
   });
 
   it("/fail/overcharge is overcharge against the bazaar reference", () => {
@@ -167,6 +172,7 @@ describe("runProbeRound against the mock seller", () => {
       expect(r.outcome).toBeNull();
       expect(r.error).toMatch(/^no_402:200/);
     }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM declared_extensions WHERE resource_id = ?").get(ids["/__mock/catalog"])).toEqual({ n: 0 });
   });
 
   it("probeReport renders and mentions the pay-to change", () => {

@@ -2,6 +2,7 @@
  * Audits end to end against the mock seller: triggers -> planAudits (caps) -> recorded decisions -> runBuy with an
  * audit source -> the audit's own result -> signed POST to the index. Plus the caps refusing and logging.
  */
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -206,6 +207,12 @@ describe("audits against the mock seller", () => {
     ]);
     expect(fresh.prepare("SELECT declared_price_atomic FROM resources WHERE id = 1").get()).toEqual({ declared_price_atomic: "12000" });
     expect(fresh.prepare("SELECT kind, old_value, new_value FROM price_events").all()).toEqual([{ kind: "listing_changed", old_value: "10000", new_value: "12000" }]);
+    // Each call keeps the entry it was judged against: read just before the purchase, its lastUpdated, and its digest.
+    const stored = (fresh.prepare("SELECT raw_json FROM resources WHERE id = 1").get() as { raw_json: string }).raw_json;
+    const refs = fresh.prepare("SELECT read_via, listing_last_updated, document_sha256, document_json FROM call_references ORDER BY call_id").all();
+    expect(refs).toEqual([0, 1].map(() => ({ read_via: "pre_purchase", listing_last_updated: "2026-10-25T08:48:11.000Z", document_sha256: createHash("sha256").update(stored, "utf8").digest("hex"), document_json: stored })));
+    // The 402 before each paid call is recorded as what the seller declares.
+    expect(fresh.prepare("SELECT last_via FROM declared_extensions WHERE resource_id = 1").all()).toEqual([{ last_via: "call" }]);
     // One lookup before the first call; our settlement dropped the cached pages, so the second call looked again.
     expect(listingUrls).toHaveLength(2);
     expect(new URL(listingUrls[0]!).searchParams.get("payTo")).toBe(payTo);
