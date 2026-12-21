@@ -63,14 +63,17 @@ function parseFlags(j: string): string[] {
 
 export function probeReport(db: Db, opts: ProbeReportOptions = {}): string {
   const since = opts.sinceMs ?? 0;
+  // Read one row at a time and keep only aggregates: `probes` gains about 10,000 rows a round, and loading them all took
+  // the export past Node's heap limit at 3 million rows (2026-12-12, nothing published for nine days). No ORDER BY, so
+  // SQLite does not sort the table either; CROSS JOIN keeps the scan on `probes` in table order.
   const probes = db
     .prepare(
       `SELECT p.resource_id, r.seller_id, s.domain, p.client_identity, p.round_id, p.ts, p.status,
               p.amount_atomic, p.latency_ms, p.outcome, p.flags_json, p.error
-       FROM probes p JOIN resources r ON r.id = p.resource_id JOIN sellers s ON s.id = r.seller_id
-       WHERE p.ts >= ? ORDER BY p.ts, p.id`,
+       FROM probes p CROSS JOIN resources r ON r.id = p.resource_id CROSS JOIN sellers s ON s.id = r.seller_id
+       WHERE p.ts >= ?`,
     )
-    .all(since) as ProbeRow[];
+    .iterate(since) as IterableIterator<ProbeRow>;
   const events = db
     .prepare(
       `SELECT e.resource_id, r.seller_id, s.domain, r.url, e.ts, e.kind, e.old_value, e.new_value, e.details_json
@@ -82,38 +85,6 @@ export function probeReport(db: Db, opts: ProbeReportOptions = {}): string {
     .prepare(`SELECT stratum, COUNT(*) AS n FROM probe_set WHERE active = 1 GROUP BY stratum`)
     .all() as { stratum: string; n: number }[];
 
-  const out: string[] = [];
-  out.push("# Probe report", "");
-  if (probes.length === 0) {
-    out.push("No probes recorded" + (since ? ` since ${iso(since)}` : "") + ".", "");
-  }
-  const first = probes[0]?.ts;
-  const last = probes[probes.length - 1]?.ts;
-  const rounds = new Set(probes.map((p) => p.round_id).filter((r): r is string => r !== null));
-  const setSize = setCounts.reduce((n, c) => n + c.n, 0);
-  const known: readonly string[] = PROBE_STRATA;
-  const byStratum = [...known.filter((st) => setCounts.some((c) => c.stratum === st)), ...setCounts.map((c) => c.stratum).filter((st) => !known.includes(st)).sort()]
-    .map((st) => `${st} ${setCounts.find((c) => c.stratum === st)?.n ?? 0}`);
-  const usedIds = [...new Set(probes.map((p) => p.client_identity))].sort();
-
-  out.push(`- Date range: ${first !== undefined && last !== undefined ? `${iso(first)} to ${iso(last)}` : "-"}`);
-  out.push(`- Rounds: ${rounds.size}`);
-  out.push(`- Probes: ${probes.length}`);
-  out.push(`- Resources in active probe set: ${setSize}${byStratum.length ? ` (${byStratum.join(", ")})` : ""}`);
-  out.push(`- Client identities used: ${usedIds.length ? usedIds.join(", ") : "-"}`);
-  for (const id of usedIds) {
-    const known = CLIENT_IDENTITIES.find((c) => c.id === id);
-    if (known) {
-      const h = Object.entries(known.headers)
-        .map(([k, v]) => `\`${k}: ${v}\``)
-        .join(", ");
-      out.push(`  - ${id} (${known.description}): ${h}`);
-    }
-  }
-  out.push(`- Note: ${IDENTITY_NOTE}`);
-  out.push("");
-
-  // ---- per seller ----
   interface Agg {
     domain: string;
     resources: Set<number>;
@@ -148,16 +119,73 @@ export function probeReport(db: Db, opts: ProbeReportOptions = {}): string {
     }
     return a;
   };
+  let probeCount = 0;
+  let first: number | undefined;
+  let last: number | undefined;
+  let ourErrors = 0;
+  const rounds = new Set<string>();
+  const identities = new Set<string>();
+  const np = new Map<string, number>();
+  // Every row's price arrives as a new string; sharing one copy per distinct price keeps `amounts` to a pointer a probe.
+  const priceStrings = new Map<string, string>();
+  const shared = (x: string): string => {
+    const seen = priceStrings.get(x);
+    if (seen !== undefined) return seen;
+    priceStrings.set(x, x);
+    return x;
+  };
   for (const p of probes) {
+    probeCount++;
+    if (first === undefined || p.ts < first) first = p.ts;
+    if (last === undefined || p.ts > last) last = p.ts;
+    if (p.round_id !== null) rounds.add(p.round_id);
+    identities.add(p.client_identity);
+
     const a = agg(p.seller_id, p.domain);
     a.resources.add(p.resource_id);
     a.probes++;
     if (p.status === 402) a.got402++;
-    if (p.amount_atomic && /^\d+$/.test(p.amount_atomic)) a.amounts.push(p.amount_atomic);
+    if (p.amount_atomic && /^\d+$/.test(p.amount_atomic)) a.amounts.push(shared(p.amount_atomic));
     if (p.latency_ms !== null) a.latencies.push(p.latency_ms);
     if (p.outcome === "overcharge") a.overcharge++;
     if (parseFlags(p.flags_json).includes("slow")) a.slow++;
+
+    if (p.outcome === "our_error") ourErrors++;
+    if (p.outcome === null && p.error !== null) {
+      const key = (p.error.split(" | ")[0] ?? p.error).trim();
+      np.set(key, (np.get(key) ?? 0) + 1);
+    }
   }
+
+  const out: string[] = [];
+  out.push("# Probe report", "");
+  if (probeCount === 0) {
+    out.push("No probes recorded" + (since ? ` since ${iso(since)}` : "") + ".", "");
+  }
+  const setSize = setCounts.reduce((n, c) => n + c.n, 0);
+  const known: readonly string[] = PROBE_STRATA;
+  const byStratum = [...known.filter((st) => setCounts.some((c) => c.stratum === st)), ...setCounts.map((c) => c.stratum).filter((st) => !known.includes(st)).sort()]
+    .map((st) => `${st} ${setCounts.find((c) => c.stratum === st)?.n ?? 0}`);
+  const usedIds = [...identities].sort();
+
+  out.push(`- Date range: ${first !== undefined && last !== undefined ? `${iso(first)} to ${iso(last)}` : "-"}`);
+  out.push(`- Rounds: ${rounds.size}`);
+  out.push(`- Probes: ${probeCount}`);
+  out.push(`- Resources in active probe set: ${setSize}${byStratum.length ? ` (${byStratum.join(", ")})` : ""}`);
+  out.push(`- Client identities used: ${usedIds.length ? usedIds.join(", ") : "-"}`);
+  for (const id of usedIds) {
+    const known = CLIENT_IDENTITIES.find((c) => c.id === id);
+    if (known) {
+      const h = Object.entries(known.headers)
+        .map(([k, v]) => `\`${k}: ${v}\``)
+        .join(", ");
+      out.push(`  - ${id} (${known.description}): ${h}`);
+    }
+  }
+  out.push(`- Note: ${IDENTITY_NOTE}`);
+  out.push("");
+
+  // ---- per seller ----
   for (const e of events) {
     const a = agg(e.seller_id, e.domain);
     if (e.kind === "quote_drift") a.drift++;
@@ -221,14 +249,6 @@ export function probeReport(db: Db, opts: ProbeReportOptions = {}): string {
   out.push("");
 
   // ---- not probeable ----
-  const np = new Map<string, number>();
-  let ourErrors = 0;
-  for (const p of probes) {
-    if (p.outcome === "our_error") ourErrors++;
-    if (p.outcome !== null || p.error === null) continue;
-    const key = (p.error.split(" | ")[0] ?? p.error).trim();
-    np.set(key, (np.get(key) ?? 0) + 1);
-  }
   const npTotal = [...np.values()].reduce((s, n) => s + n, 0);
   out.push(`## Not probeable (${npTotal} probes)`, "");
   if (npTotal === 0) out.push("None.");
