@@ -214,19 +214,23 @@ export const QUERIES = {
     GROUP BY to_addr, value_atomic ORDER BY to_addr, value_atomic`,
 
   /**
-   * Transfers whose predecessor with identical (from_addr, to_addr, value_atomic)
-   * is at most @window_ms earlier (block_ts is unix ms). prev_id lets JS group
-   * them into runs: a row whose prev_id is not itself returned starts a run.
+   * Followers and runs per (pay_to, value). A follower is a transfer whose predecessor with identical (from_addr,
+   * to_addr, value_atomic) is at most @window_ms earlier (block_ts is unix ms); a run starts at a follower whose own
+   * predecessor is not a follower. Counted here, not in JS: the followers were 944,000 rows on 2026-11-01, and
+   * the export has to fit in under 1 GB of heap.
+   * NOT INDEXED: almost every row matches, and by itself SQLite walks the (network, tx_hash) index, one random row
+   * fetch each (28 s against 10 s for the same counts on a fast disk).
    */
   chain_proxy_duplicate_runs: `WITH t AS (
-      SELECT id, tx_hash, from_addr, to_addr, value_atomic, block_ts,
-        LAG(block_ts) OVER w AS prev_ts, LAG(id) OVER w AS prev_id
-      FROM chain_transfers WHERE ${CHAIN_WINDOW}
+      SELECT to_addr, value_atomic, block_ts,
+        LAG(block_ts) OVER w AS prev_ts, LAG(block_ts, 2) OVER w AS prev2_ts
+      FROM chain_transfers NOT INDEXED WHERE ${CHAIN_WINDOW}
       WINDOW w AS (PARTITION BY from_addr, to_addr, value_atomic ORDER BY block_ts, block_number, log_index, id)
     )
-    SELECT id, tx_hash, from_addr, to_addr, value_atomic, block_ts, prev_ts, prev_id
+    SELECT to_addr AS pay_to, value_atomic, COUNT(*) AS followers,
+      SUM(CASE WHEN prev2_ts IS NOT NULL AND prev_ts - prev2_ts <= @window_ms THEN 0 ELSE 1 END) AS runs
     FROM t WHERE prev_ts IS NOT NULL AND block_ts - prev_ts <= @window_ms
-    ORDER BY to_addr, block_ts, id`,
+    GROUP BY to_addr, value_atomic ORDER BY to_addr, value_atomic`,
 
   /** Per pay_to totals (all transfers incl. dust; dust is removed in JS from the histogram). */
   chain_totals: `SELECT to_addr AS pay_to, COUNT(*) AS n, COUNT(DISTINCT from_addr) AS payers,

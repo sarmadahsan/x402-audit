@@ -201,7 +201,7 @@ export function computeReport(db: Db, opts: ComputeOptions): ReportData {
   const dustFloor = opts.dustFloorAtomic ?? pvw.reduce((m, r) => (big(r.dust_floor_atomic) > m ? big(r.dust_floor_atomic) : m), 0n);
   const hist = q<{ pay_to: string; value_atomic: string; n: number }>("chain_proxy", "chain_proxy_overcharge");
   const totals = q<{ pay_to: string; n: number; first_ts: number; last_ts: number }>("chain_proxy", "chain_totals");
-  const dupRows = q<{ id: number; to_addr: string; value_atomic: string; prev_id: number }>("chain_proxy", "chain_proxy_duplicate_runs", {
+  const dupRows = q<{ pay_to: string; value_atomic: string; followers: number; runs: number }>("chain_proxy", "chain_proxy_duplicate_runs", {
     window_ms: DUPLICATE_RUN_WINDOW_S * 1000,
   });
 
@@ -242,14 +242,17 @@ export function computeReport(db: Db, opts: ComputeOptions): ReportData {
         }
     perPayToOut.push({ pay_to: payTo, transfers: e.transfers, total_atomic: e.total.toString(), mode_atomic: mode?.toString() ?? null, over_mode: over, duplicates: 0 });
   }
-  const dupKept = dupRows.filter((r) => big(r.value_atomic) >= dustFloor);
-  const dupIds = new Set(dupKept.map((r) => r.id));
   let dupSum = 0n;
   let dupRuns = 0;
-  for (const r of dupKept) {
-    dupSum += big(r.value_atomic);
-    if (!dupIds.has(r.prev_id)) dupRuns++;
-    dupByPayTo.set(r.to_addr, (dupByPayTo.get(r.to_addr) ?? 0) + 1);
+  let dupCount = 0;
+  for (const r of dupRows) {
+    const v = big(r.value_atomic);
+    if (v < dustFloor) continue; // a run has one value, so dust drops whole runs
+    const followers = num(r.followers);
+    dupSum += v * BigInt(followers);
+    dupRuns += num(r.runs);
+    dupCount += followers;
+    dupByPayTo.set(r.pay_to, (dupByPayTo.get(r.pay_to) ?? 0) + followers);
   }
   for (const p of perPayToOut) p.duplicates = dupByPayTo.get(p.pay_to) ?? 0;
   const firstTs = totals.length ? Math.min(...totals.map((t) => num(t.first_ts))) : null;
@@ -450,9 +453,9 @@ export function computeReport(db: Db, opts: ComputeOptions): ReportData {
       },
       duplicate_proxy: {
         runs: dupRuns,
-        count: dupKept.length,
+        count: dupCount,
         sum_atomic: dupSum.toString(),
-        count_rate: chainTransfers ? dupKept.length / chainTransfers : 0,
+        count_rate: chainTransfers ? dupCount / chainTransfers : 0,
         dollar_rate: bigRatio(dupSum, chainTotal),
         window_s: DUPLICATE_RUN_WINDOW_S,
       },
