@@ -296,7 +296,8 @@ export const QUERIES = {
 
   /** Per resource with at least @min_calls denominator rows. */
   buy_resources_min_calls: `${SELLER_CTE}
-    SELECT c.resource_id AS resource_id, ${RATE_COLS}
+    SELECT c.resource_id AS resource_id, ${RATE_COLS},
+      MAX(CASE WHEN failed = 0 THEN c.ts END) AS last_delivered_ts
     FROM b JOIN calls c ON c.id = b.id
     WHERE in_denom = 1
     GROUP BY c.resource_id HAVING COUNT(*) >= @min_calls
