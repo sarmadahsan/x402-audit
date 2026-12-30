@@ -282,7 +282,7 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
   const sellersJson = { ...header, min_calls: SELLER_MIN_CALLS, low_sample_min_calls: SELLER_LOW_SAMPLE_MIN_CALLS, sellers: main, low_sample: low };
 
   // ---------------------------------------------------------- resources.json
-  const resRates = q<RateAgg & { resource_id: number }>("buy_resources_min_calls", { min_calls: RESOURCE_MIN_CALLS });
+  const resRates = q<RateAgg & { resource_id: number; last_delivered_ts: number | null }>("buy_resources_min_calls", { min_calls: RESOURCE_MIN_CALLS });
   const resFt = q<{ resource_id: number; outcome: string; n: number }>("buy_resource_failure_types");
   const resMeta = new Map(q<{ resource_id: number; url: string; method: string; domain: string; listed_atomic: string | null }>("resource_meta").map((r) => [num(r.resource_id), r]));
   const resHist = histBy((r) => num(r.resource_id));
@@ -309,6 +309,7 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
         wilson_low: c.lo,
         wilson_high: c.hi,
         failures_by_type: typesOf(resFt.filter((x) => num(x.resource_id) === id)),
+        last_delivered_at: iso(r.last_delivered_ts == null ? null : num(r.last_delivered_ts)),
       };
     })
     .sort((a, b) => b.failure_rate - a.failure_rate || b.calls - a.calls || a.url.localeCompare(b.url));
@@ -629,6 +630,7 @@ Resources with at least 10 denominator calls, sorted by failure rate descending.
 - \`overcharge_ratio\`: max quote divided by listed price (null without a listed price).
 - \`calls\` / \`failures\` / \`failure_rate\` / \`wilson_low\` / \`wilson_high\`: as for sellers.
 - \`failures_by_type\`: failures split into non_delivery, overcharge, duplicate, wrong_goods.
+- \`last_delivered_at\`: ISO 8601 UTC time of the newest denominator call that is not a failure, null if there is none. An \`injection\` outcome counts as delivered here, so this date is not a safety check. \`flagged_injection\` in summary.json counts those responses separately.
 
 ## evidence/<domain>.json
 One file per seller in sellers.json (both arrays); up to 25 most recent failures.
