@@ -223,6 +223,29 @@ sellers changes. The report's study-window figure (2026-10-24 20:25 to
 revision) is a separate, frozen line with its dates, and is never recomputed
 from later data.
 
+### Returned payments
+
+Some sellers settle first and send the money back when the call fails. A
+buyer needs two answers, so they are stored apart: the outcome says whether
+the call delivered, `settlement_returns` says whether the payment came back.
+A returned payment stays `non_delivery` and stays in every rate.
+
+A return names no payment: it is a plain USDC `Transfer` from the pay-to to
+the payer. `chain returns` therefore matches on payer, pay-to, exact value and
+time (after the payment, within the window, 60 minutes by default), against
+every settlement of ours, delivered or not. A signed call whose settlement is
+not on record competes too: a return it could own is never linked.
+
+| Status | Meaning |
+|---|---|
+| `returned` | An exact return that can belong to this payment and to no other. Both transactions are recorded. |
+| `none_observed` | No exact return in the window. Not proof of a loss: it may come later, from another address, in another amount or off chain. |
+| `unresolved` | A return exists but could as well belong to another payment of the same price. No link is recorded. |
+
+No row means the payment was not checked (the window is still open, another
+call that could own the return is still `indeterminate`, or the RPC no longer
+serves those logs).
+
 ## Secondary flags
 
 | Constant | Meaning |

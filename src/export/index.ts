@@ -9,6 +9,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { atomicToUsd, MAINNET, usdToAtomic } from "../config/index.js";
 import type { Db } from "../db/index.js";
+import { returnsByCall } from "../chain/returns.js";
 import { computeReport, countRate, dollarRate, modeOf } from "../report/compute.js";
 import { runQuery, SELLER_WINDOW_CALLS, type QueryParams } from "../report/queries.js";
 import { probeReport } from "../probe/report.js";
@@ -345,6 +346,7 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
     l.push({ ...publicCorrection(k), call_timestamp: iso(num(k.call_ts)), resource: k.url, method: k.method, settlement_tx_hash: tx, basescan_url: tx ? explorer + tx : null });
     correctionsBySeller.set(num(k.seller_id), l);
   }
+  const returns = returnsByCall(db);
   const samples = new Map<number, unknown[]>();
   for (const s of q<{ call_id: number; seller_id: number; outcome: string; ts: number; url: string; method: string; source: string; quote_atomic: string | null; reference_atomic: string | null; reference_source: string | null; http_status: number | null; tx_hash: string | null }>("buy_failure_samples")) {
     if (!HEADLINE_FAILURE_OUTCOMES.has(s.outcome as never)) continue;
@@ -366,6 +368,17 @@ export function runExport(db: Db, o: ExportOptions): { files: string[]; sellers:
       validator_failures: vf.get(num(s.call_id)) ?? [],
       settlement_tx_hash: tx,
       basescan_url: tx ? explorer + tx : null,
+      return_checks: (returns.get(num(s.call_id)) ?? []).map((r) => ({
+        status: r.status,
+        amount_usdc: usdc(r.value_atomic),
+        payment_tx_hash: r.payment_tx_hash,
+        return_tx_hash: r.tx_hash,
+        return_basescan_url: r.tx_hash ? explorer + r.tx_hash : null,
+        seconds_after_payment: r.block_ts === null ? null : (num(r.block_ts) - num(r.payment_ts)) / 1000,
+        candidates: num(r.candidates),
+        window_minutes: num(r.window_ms) / 60_000,
+        checked_at: iso(num(r.checked_at)),
+      })),
     });
     samples.set(num(s.seller_id), l);
   }
@@ -643,6 +656,7 @@ One file per seller in sellers.json (both arrays); up to 25 most recent failures
 - \`http_status\`: status of the paid response (null if none arrived).
 - \`validator_failures\`: validators that failed, with their reason code.
 - \`settlement_tx_hash\` / \`basescan_url\`: on-chain settlement of the payment, if one was matched.
+- \`return_checks\`: whether the money came back, per settlement of the call; empty if not checked. It never changes \`outcome\` or any failure count: delivery and refund are separate answers. \`status\` is \`returned\` (a USDC transfer of exactly the paid amount from the pay-to back to the payer that can belong to no other payment of ours: \`payment_tx_hash\` and \`return_tx_hash\` are the two sides), \`none_observed\` (no such transfer within \`window_minutes\` of the payment; not proof of a loss, a seller may return later, from another address, in another amount or off chain) or \`unresolved\` (\`candidates\` transfers exist that could as well belong to another payment of the same price).
 - \`correction\`: the row's latest operator correction, or null. \`kind\` is \`reference_price\` (the reference the row was judged against was wrong at purchase time; the row was re-classified: \`old_reference_price_usdc\` / \`new_reference_price_usdc\`, \`old_outcome\` / \`new_outcome\`) or \`stale_listing\` (the row stands: the Bazaar really listed the lower price when we bought; \`note\` says so). \`at\`, \`reason\` and \`evidence\` are public.
 - \`corrections_total\` / \`corrections\`: every correction to this seller's calls, newest first, with the call's \`call_timestamp\`, \`resource\`, \`method\` and settlement; a re-scored row that is no longer a failure is still here.
 

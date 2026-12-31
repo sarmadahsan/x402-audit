@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import { blockAtTimestamp, makeChainClient } from "../chain/client.js";
 import { assignSellerVolumes, topPayTos } from "../chain/rank.js";
+import { checkReturns, DEFAULT_RETURN_WINDOW_MS } from "../chain/returns.js";
 import { scanPayToVolume } from "../chain/volume.js";
 import { verifyAll, verifySample } from "../chain/verify.js";
 import { computeChainProxies, renderChainReport } from "../chain/report.js";
@@ -123,6 +124,20 @@ export function registerChain(program: Command, globals: (cmd: Command) => { net
       const payTos = o.payto?.map((p) => p.toLowerCase()) ?? topPayTos(ctx.db, { network: ctx.network, n: o.top }).map((t) => t.payTo);
       const stats = await verifyAll(ctx.db, { client, network: ctx.network, payTos, log });
       console.log(JSON.stringify(stats));
+    });
+  chain
+    .command("returns")
+    .description("look for exact USDC returns of settled non_delivery payments (recorded separately; outcomes do not change)")
+    .option("--window-minutes <n>", "how long after a payment a return still counts", (v) => parseInt(v, 10), DEFAULT_RETURN_WINDOW_MS / 60_000)
+    .option("--max-age-days <n>", "only check payments at most this old (default: all)", (v) => parseInt(v, 10))
+    .action(async function (this: Command, o: { windowMinutes: number; maxAgeDays?: number }) {
+      if (!Number.isInteger(o.windowMinutes) || o.windowMinutes < 1) throw new Error("--window-minutes must be a whole number of at least 1");
+      if (o.maxAgeDays !== undefined && (!Number.isInteger(o.maxAgeDays) || o.maxAgeDays < 1)) throw new Error("--max-age-days must be a whole number of at least 1");
+      const g = globals(this);
+      const ctx = chainCtx(g.network, g.db);
+      const client = makeChainClient({ rpcUrl: ctx.rpcUrl, network: ctx.network });
+      const maxAge = o.maxAgeDays === undefined ? {} : { maxAgeMs: o.maxAgeDays * 86_400_000 };
+      console.log(JSON.stringify(await checkReturns(ctx.db, { client, network: ctx.network, windowMs: o.windowMinutes * 60_000, ...maxAge, log })));
     });
   chain
     .command("report")

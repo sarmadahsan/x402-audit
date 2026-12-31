@@ -2,7 +2,7 @@
 # Keeps the public index alive without an operator.
 #   hourly : `probe select` (every listed seller not yet in the probe set gets one resource, stratum all; free, adds
 #            only), one probe round over the whole probe set (PROBE_CONCURRENCY sellers at a time, one request in flight
-#            per seller, stopped after PROBE_ROUND_MINUTES), settlement re-check (moves no money), export, publish
+#            per seller, stopped after PROBE_ROUND_MINUTES), settlement re-check and returned payments (both move no money), export, publish
 #   6-hour : at each hour in LOOP_RUN_HOURS_UTC (00, 06, 12, 18), a gated live buy with coverage-first allocation
 #            (--allocation coverage: COVERAGE_SHARE of the run to sellers below 30 calls, the rest to maintenance; every
 #            planned call written to run_allocations before signing) plus the expensive-sellers lane and, when
@@ -156,6 +156,9 @@ hourly() {
     # Indeterminate and unconfirmed rows are re-checked for 24 h after a buy; moves no money.
     run "${CLI[@]}" buy resolve || true
     run "${CLI[@]}" buy reconcile --apply || true
+    # Did failed calls get their money back? Read-only on chain, after the re-check so settlements are on record. Recent
+    # payments only: older ones would be asked for every hour once the RPC has dropped their logs.
+    run "${CLI[@]}" chain returns --max-age-days 7 || log "chain returns failed; will retry next hour"
   fi
   export_publish || true
 }

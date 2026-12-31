@@ -235,6 +235,23 @@ CREATE TABLE IF NOT EXISTS settlements (
 );
 CREATE INDEX IF NOT EXISTS settlements_intent ON settlements(intent_id);
 
+-- Whether a settled `non_delivery` payment came back (`chain returns`, src/chain/returns.ts). One row per checked
+-- settlement; no row means not checked. Never changes the call's outcome. tx_hash..value_atomic are the return
+-- transfer and are set only when status = 'returned'.
+CREATE TABLE IF NOT EXISTS settlement_returns (
+  settlement_id INTEGER PRIMARY KEY REFERENCES settlements(id),
+  status        TEXT NOT NULL CHECK (status IN ('returned','none_observed','unresolved')),
+  candidates    INTEGER NOT NULL,              -- exact returns that could belong to this payment
+  tx_hash       TEXT,
+  log_index     INTEGER,
+  block_number  INTEGER,
+  block_ts      INTEGER,
+  value_atomic  TEXT,
+  window_ms     INTEGER NOT NULL,              -- how long after the payment we looked
+  checked_at    INTEGER NOT NULL,
+  UNIQUE (tx_hash, log_index)                  -- one return pays back one payment
+);
+
 CREATE TABLE IF NOT EXISTS halts (
   id        INTEGER PRIMARY KEY,
   run_id    INTEGER REFERENCES runs(id),
