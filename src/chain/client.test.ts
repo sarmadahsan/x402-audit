@@ -53,4 +53,34 @@ describe("blockAtTimestamp", () => {
   it("returns latest for a future timestamp", async () => {
     expect(await blockAtTimestamp(mk(), tsOf(LATEST) + 100n)).toBe(LATEST);
   });
+
+  it("finds it with 0.2 s blocks and across the change from 2 s", async () => {
+    // Base: 2 s blocks up to SWITCH, then five blocks a second that share a whole-second timestamp.
+    const SWITCH = 53_556_227n;
+    const HEAD = 77_752_105n;
+    const at = (n: bigint) => GENESIS + (n <= SWITCH ? 2n * n : 2n * SWITCH + (n - SWITCH) / 5n);
+    const first = (t: bigint) => {
+      let lo = 0n,
+        hi = HEAD;
+      while (lo < hi) {
+        const m = (lo + hi) / 2n;
+        if (at(m) >= t) hi = m;
+        else lo = m + 1n;
+      }
+      return lo;
+    };
+    for (const back of [1n, 60n, 660n, 3_600n, 86_400n, 7n * 86_400n, 30n * 86_400n, 56n * 86_400n, 57n * 86_400n, 60n * 86_400n, 90n * 86_400n, 365n * 86_400n, at(HEAD) - at(SWITCH), at(HEAD) - GENESIS]) {
+      let calls = 0;
+      const client = {
+        getBlock: async (a?: { blockNumber?: bigint; blockTag?: string }) => {
+          calls++;
+          const n = a?.blockNumber ?? HEAD;
+          return { number: n, timestamp: at(n) };
+        },
+      };
+      const t = at(HEAD) - back;
+      expect(await blockAtTimestamp(client, t)).toBe(first(t));
+      expect(calls).toBeLessThanOrEqual(25);
+    }
+  });
 });

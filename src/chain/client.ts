@@ -48,13 +48,16 @@ export interface BlockReader {
 
 const LATEST_TTL_MS = 10_000;
 const latestCache = new WeakMap<object, { n: bigint; ts: bigint; at: number }>();
-const BASE_BLOCK_SECONDS = 2n;
-const MAX_CALLS = 25;
+/** Only the first guess uses this; every later one uses the rate measured between known blocks. */
+const FIRST_GUESS_BLOCK_SECONDS = 2n;
+const MAX_CALLS = 40;
 
 /**
  * First block with timestamp >= tsSeconds. If tsSeconds is past the latest block, returns the latest block.
- * Base produces a block every 2 s, so a linear estimate from the latest block is usually exact or off by one;
- * the search interpolates for a few steps, then bisects, and uses at most ~25 RPC calls.
+ * The block time is measured, not assumed: Base went from 2 s to 0.2 s blocks on 2026-11-05, so a range can span
+ * both, and several blocks can share one timestamp. Each guess interpolates between known blocks and overshoots a
+ * little, so the target gets bracketed from both sides; a guess that does not halve the bracket is followed by a
+ * bisection.
  */
 export async function blockAtTimestamp(client: Pick<BlockReader, "getBlock">, tsSeconds: number | bigint): Promise<bigint> {
   const target = BigInt(tsSeconds);
@@ -77,26 +80,34 @@ export async function blockAtTimestamp(client: Pick<BlockReader, "getBlock">, ts
   // Invariant: hi.ts >= target; lo (if known) has lo.ts < target.
   let hi = { n: latest.n, ts: latest.ts };
   let lo: { n: bigint; ts: bigint } | null = null;
-  let step = 0;
+  const top = hi;
+  let pad = 4n; // blocks to overshoot by; doubles while the guesses stay on one side
+  let side: "hi" | "lo" | null = null;
+  let bisect = false;
   while (calls < MAX_CALLS) {
     if (lo && hi.n - lo.n <= 1n) return hi.n;
     if (!lo && hi.n === 0n) return 0n;
+    const width: bigint | null = lo ? hi.n - lo.n : null;
     let guess: bigint;
     if (!lo) {
-      // Estimate from hi assuming 2 s blocks, aim one block low so we land on a lower bracket.
-      const back = (hi.ts - target + BASE_BLOCK_SECONDS - 1n) / BASE_BLOCK_SECONDS + 1n + BigInt(step) * 8n;
-      guess = hi.n - back < 0n ? 0n : hi.n - back;
-    } else if (step < 4 && hi.ts > lo.ts) {
-      guess = lo.n + ((target - lo.ts) * (hi.n - lo.n)) / (hi.ts - lo.ts);
+      const dt = hi.ts - target;
+      const back = hi.n < top.n && hi.ts < top.ts ? (dt * (top.n - hi.n)) / (top.ts - hi.ts) : dt / FIRST_GUESS_BLOCK_SECONDS;
+      guess = hi.n - back - pad;
+      if (guess < 0n) guess = 0n;
+    } else if (bisect) {
+      guess = (lo.n + hi.n) / 2n;
+    } else {
+      guess = lo.n + ((target - lo.ts) * (hi.n - lo.n)) / (hi.ts - lo.ts) + (side === "hi" ? -pad : pad);
       if (guess <= lo.n) guess = lo.n + 1n;
       if (guess >= hi.n) guess = hi.n - 1n;
-    } else {
-      guess = (lo.n + hi.n) / 2n;
     }
-    step++;
     const ts = await tsOf(guess);
-    if (ts >= target) hi = { n: guess, ts };
+    const now = ts >= target ? "hi" : "lo";
+    if (now === "hi") hi = { n: guess, ts };
     else lo = { n: guess, ts };
+    pad = now === side ? pad * 2n : 4n;
+    side = now;
+    bisect = !bisect && width !== null && lo !== null && (hi.n - lo.n) * 2n > width;
   }
   if (lo && hi.n - lo.n <= 1n) return hi.n;
   throw new Error(`blockAtTimestamp(${target}) did not converge in ${MAX_CALLS} calls (lo=${lo?.n}, hi=${hi.n})`);
